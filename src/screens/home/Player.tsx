@@ -344,6 +344,10 @@ const getQualityIconName = (
 // URL of the phone's torrent stream server, which only listens on loopback.
 const TORRENT_STREAM_URL = /^http:\/\/127\.0\.0\.1:\d+\/stream\//i;
 
+// No forward progress for this long on a non-live stream means the player is
+// stalled with no data moving; recover by reloading or switching stream.
+const STALL_WATCH_MS = 30_000;
+
 const isCastableStreamUrl = (streamUrl: string, streamType?: string) => {
   // The delivery server relays the torrent stream to the receiver.
   if (TORRENT_STREAM_URL.test(streamUrl)) {
@@ -1048,6 +1052,7 @@ const Player = ({route}: Props): React.JSX.Element => {
   const [currentPlaybackTime, setCurrentPlaybackTime] = useState(0);
   const playbackTimeRef = useRef(0);
   const playbackRenderKeyRef = useRef('');
+  const stallWatchRef = useRef<{position: number; at: number} | null>(null);
   const combinedSkipsRef = useRef<SkipInterval[]>([]);
   const liveTimelineRef = useRef(false);
   useEffect(() => {
@@ -1348,6 +1353,16 @@ const Player = ({route}: Props): React.JSX.Element => {
       handleProgress(e);
       checkSleepTimer();
       prefetchNextEpisode(e.currentTime, e.seekableDuration);
+      const currentTime = Number(e.currentTime) || 0;
+      const stallWatch = stallWatchRef.current;
+      const stalledForLongEnough =
+        stallWatch !== null &&
+        Date.now() - stallWatch.at >= STALL_WATCH_MS &&
+        Math.abs(stallWatch.position - currentTime) < 0.25;
+      stallWatchRef.current = {position: currentTime, at: Date.now()};
+      if (stalledForLongEnough && !isPaused) {
+        handlePlaybackStall();
+      }
       playbackTimeRef.current = e.currentTime;
       if (liveTimelineRef.current) {
         setCurrentPlaybackTime(e.currentTime);
@@ -1364,7 +1379,7 @@ const Player = ({route}: Props): React.JSX.Element => {
       }
     },
     [handleProgress, videoPositionRef, checkSleepTimer, prefetchNextEpisode, isPaused,
-      route.params.localContent, continueWatchingId, activeEpisode, recordLivePlayback],
+      route.params.localContent, continueWatchingId, activeEpisode, recordLivePlayback, handlePlaybackStall],
   );
 
   // The TV timeline shows the running time, so it needs every progress tick.
@@ -1541,6 +1556,16 @@ const Player = ({route}: Props): React.JSX.Element => {
   // Sent again before the video loads, in case the setting changed since startup.
   useMemo(() => syncParallelStreaming(), []);
   const backBufferMB = useMemo(() => settingsStorage.getBackBufferMB(), []);
+  // UHD needs more look-ahead: 64 MB is only a few seconds of a 4K remux, and
+  // resuming 3 s after a stall runs dry before the next segment arrives.
+  // The native load control still caps the size by heap and total RAM.
+  const uhdStream = useMemo(
+    () => /(?:4k|2160|uhd)/i.test(selectedStream?.quality || ''),
+    [selectedStream?.quality],
+  );
+  const forwardBufferForStream = uhdStream
+    ? Math.max(forwardBufferMB, 128)
+    : forwardBufferMB;
   const showMediaControls = useMemo(
     () => settingsStorage.showMediaControls(),
     [],
@@ -2124,6 +2149,53 @@ const Player = ({route}: Props): React.JSX.Element => {
       videoPositionRef,
     ],
   );
+
+  // Progress can stall without an onError event firing, so recovery runs from
+  // the progress timeline too: reload once, then move to the next stream.
+  const handlePlaybackStall = useCallback(() => {
+    const stream = selectedStreamRef.current;
+    if (!stream || isTorrentStream(stream) || isLocalPath(stream?.link)) {
+      return;
+    }
+    const {action, state} = decidePlaybackError(
+      playbackRetryRef.current,
+      stream,
+      {error: {errorCode: '22001'}},
+      Date.now(),
+    );
+    playbackRetryRef.current = state;
+    if (action === 'retry') {
+      const position = videoPositionRef.current.position;
+      keepPosition(position);
+      setReloadStart(prev => ({
+        stream,
+        ms: getReloadStartMs(position, prev?.stream === stream ? prev.ms : undefined),
+      }));
+      ToastAndroid.show('Playback interrupted, retrying', ToastAndroid.SHORT);
+      return;
+    }
+    if (!switchToNextStreamRef.current()) {
+      setPlaybackError({
+        ...formatPlaybackErrorDetails({error: {errorCode: '22001'}}, {
+          decoderMode: decoderModeRef.current,
+          streamTitle: stream?.server,
+          exhaustedServers: true,
+        }),
+        exhaustedServers: true,
+      });
+    }
+    setShowControls(true);
+  }, [
+    getReloadStartMs,
+    keepPosition,
+    setPlaybackError,
+    setReloadStart,
+    setShowControls,
+    switchToNextStream,
+    isLocalPath,
+    isTorrentStream,
+    videoPositionRef,
+  ]);
 
   // Playing a device file skips the stream fetch. Opening the Server tab is the
   // moment the user wants alternatives, so load them then.
@@ -3152,12 +3224,14 @@ const Player = ({route}: Props): React.JSX.Element => {
         bufferConfig: {
           // Sizes decide how much is buffered (patched native load control);
           // the long time limits only stop low-bitrate video buffering forever.
-          minBufferMs: 8000,
+          minBufferMs: uhdStream ? 15000 : 8000,
           maxBufferMs: 10 * 60 * 1000,
-          bufferForPlaybackMs: 1500,
-          bufferForPlaybackAfterRebufferMs: 3000,
+          // A UHD stream needs a longer lead-in; starting or resuming too early
+          // runs dry before the next segment arrives and stalls again.
+          bufferForPlaybackMs: uhdStream ? 4000 : 1500,
+          bufferForPlaybackAfterRebufferMs: uhdStream ? 6000 : 3000,
           backBufferDurationMs: backBufferMB > 0 ? 10 * 60 * 1000 : 0,
-          forwardBufferMB,
+          forwardBufferMB: forwardBufferForStream,
           backBufferMB,
           maxHeapAllocationPercent: 0.18,
           minBufferMemoryReservePercent: 0.2,
@@ -3271,7 +3345,8 @@ const Player = ({route}: Props): React.JSX.Element => {
       hideSeekButtons,
       showControls,
       useSharedControlAnimations,
-      forwardBufferMB,
+      forwardBufferForStream,
+      uhdStream,
       backBufferMB,
     ],
   );
